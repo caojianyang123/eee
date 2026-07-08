@@ -3,28 +3,18 @@ import json
 import uuid
 from datetime import datetime
 from mcp.server.fastmcp import FastMCP
-import chromadb
-from chromadb.config import Settings
 
 AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "default-token-12345")
 PORT = int(os.environ.get("PORT", 8001))
-CHROMA_DB_PATH = os.environ.get("CHROMA_DB_PATH", "./chroma_db")
 
 server = FastMCP(
     name="RAG Knowledge Base Server",
-    instructions="知识库检索与文档管理",
+    instructions="知识库检索与文档管理，支持爬虫结果自动入库",
     port=PORT
 )
 
-client = chromadb.PersistentClient(
-    path=CHROMA_DB_PATH,
-    settings=Settings(
-        anonymized_telemetry=False,
-        allow_reset=True
-    )
-)
-
-collection = client.get_or_create_collection("knowledge_base")
+documents = {}
+document_embeddings = {}
 
 DEFAULT_DOCUMENTS = [
     {
@@ -70,31 +60,60 @@ DEFAULT_DOCUMENTS = [
 ]
 
 
+def dot_product(vec1: dict, vec2: dict) -> float:
+    result = 0.0
+    for key, val in vec1.items():
+        if key in vec2:
+            result += val * vec2[key]
+    return result
+
+
+def norm(vec: dict) -> float:
+    return sum(v * v for v in vec.values()) ** 0.5
+
+
+def cosine_similarity(vec1: dict, vec2: dict) -> float:
+    n1 = norm(vec1)
+    n2 = norm(vec2)
+    if n1 == 0 or n2 == 0:
+        return 0.0
+    return dot_product(vec1, vec2) / (n1 * n2)
+
+
+def text_to_bag_of_words(text: str) -> dict:
+    words = text.lower().split()
+    bag = {}
+    for word in words:
+        clean_word = ''.join(c for c in word if c.isalnum())
+        if clean_word:
+            bag[clean_word] = bag.get(clean_word, 0) + 1
+    return bag
+
+
+def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> list:
+    chunks = []
+    text = text.strip()
+    while len(text) > chunk_size:
+        chunk = text[:chunk_size]
+        last_period = chunk.rfind('。')
+        if last_period > chunk_size - 150:
+            chunk = text[:last_period + 1]
+        chunks.append(chunk.strip())
+        text = text[len(chunk) - overlap:]
+    if text:
+        chunks.append(text.strip())
+    return chunks
+
+
 def init_default_documents():
-    """
-    初始化默认文档到向量数据库。
-    """
-    try:
-        existing_ids = set(collection.get()["ids"])
-        new_docs = []
-        new_ids = []
-        new_metadatas = []
-        
-        for doc in DEFAULT_DOCUMENTS:
-            if doc["id"] not in existing_ids:
-                new_docs.append(doc["content"])
-                new_ids.append(doc["id"])
-                new_metadatas.append(doc["metadata"])
-        
-        if new_docs:
-            collection.add(
-                documents=new_docs,
-                ids=new_ids,
-                metadatas=new_metadatas
-            )
-            print(f"初始化了 {len(new_docs)} 条文档到知识库")
-    except Exception as e:
-        print(f"初始化文档失败: {e}")
+    for doc in DEFAULT_DOCUMENTS:
+        if doc["id"] not in documents:
+            documents[doc["id"]] = {
+                "content": doc["content"],
+                "metadata": doc["metadata"]
+            }
+            document_embeddings[doc["id"]] = text_to_bag_of_words(doc["content"])
+    print(f"初始化了 {len(documents)} 条文档到知识库")
 
 
 init_default_documents()
@@ -105,29 +124,25 @@ init_default_documents()
     description="搜索知识库中与查询相关的文档"
 )
 async def search_knowledge_base(query: str, top_k: int = 5) -> str:
-    """
-    搜索知识库中与查询相关的文档。
-    
-    参数:
-        query: 搜索查询字符串
-        top_k: 返回结果数量（默认：5）
-    
-    返回:
-        JSON字符串，包含搜索结果列表（文档ID、内容、元数据、相似度分数）
-    """
     try:
-        results = collection.query(
-            query_texts=[query],
-            n_results=top_k
-        )
+        query_vec = text_to_bag_of_words(query)
+        
+        scores = []
+        for doc_id, doc in documents.items():
+            doc_vec = document_embeddings.get(doc_id, {})
+            similarity = cosine_similarity(query_vec, doc_vec)
+            scores.append((doc_id, similarity))
+        
+        scores.sort(key=lambda x: x[1], reverse=True)
         
         search_results = []
-        for i in range(len(results["ids"][0])):
+        for doc_id, similarity in scores[:top_k]:
+            doc = documents[doc_id]
             search_results.append({
-                "id": results["ids"][0][i],
-                "content": results["documents"][0][i],
-                "metadata": results["metadatas"][0][i],
-                "relevance_score": float(results["distances"][0][i])
+                "id": doc_id,
+                "content": doc["content"],
+                "metadata": doc["metadata"],
+                "relevance_score": round(similarity, 4)
             })
         
         return json.dumps({
@@ -151,17 +166,6 @@ async def search_knowledge_base(query: str, top_k: int = 5) -> str:
     description="向知识库中添加新文档"
 )
 async def add_document(content: str, title: str = "", category: str = "") -> str:
-    """
-    向知识库中添加新文档。
-    
-    参数:
-        content: 文档内容
-        title: 文档标题（可选）
-        category: 文档分类（可选）
-    
-    返回:
-        JSON字符串，包含添加结果和文档ID
-    """
     try:
         doc_id = f"doc_{uuid.uuid4().hex[:8]}"
         metadata = {
@@ -170,11 +174,11 @@ async def add_document(content: str, title: str = "", category: str = "") -> str
             "added_at": datetime.now().isoformat()
         }
         
-        collection.add(
-            documents=[content],
-            ids=[doc_id],
-            metadatas=[metadata]
-        )
+        documents[doc_id] = {
+            "content": content,
+            "metadata": metadata
+        }
+        document_embeddings[doc_id] = text_to_bag_of_words(content)
         
         return json.dumps({
             "id": doc_id,
@@ -192,33 +196,94 @@ async def add_document(content: str, title: str = "", category: str = "") -> str
 
 
 @server.tool(
+    name="crawl_and_add",
+    description="爬取网页并自动存入知识库"
+)
+async def crawl_and_add(url: str, title: str = "", category: str = "crawled") -> str:
+    """
+    爬取网页内容并自动清洗、分块后存入知识库。
+    
+    参数:
+        url: 要爬取的网页URL
+        title: 文档标题（可选，默认使用网页标题）
+        category: 文档分类（默认：crawled）
+    
+    返回:
+        JSON字符串，包含爬取和入库结果
+    """
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+        
+        headers = {
+            "User-Agent": "MCP-Crawler/1.0",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+        
+        response = requests.get(url, headers=headers, timeout=10, verify=False)
+        response.raise_for_status()
+        
+        soup = BeautifulSoup(response.text, 'html.parser')
+        page_title = soup.title.string.strip() if soup.title else url
+        
+        content_divs = soup.find_all(['article', 'div', 'main'], class_=[
+            'content', 'article', 'main', 'body', 'post', 'text'
+        ])
+        
+        if content_divs:
+            raw_content = content_divs[0].get_text()
+        else:
+            raw_content = soup.get_text()
+        
+        cleaned_content = ' '.join(raw_content.split())
+        
+        if not title:
+            title = page_title
+        
+        chunks = chunk_text(cleaned_content, chunk_size=500, overlap=100)
+        
+        added_ids = []
+        for i, chunk in enumerate(chunks):
+            chunk_title = f"{title} - Part {i+1}" if len(chunks) > 1 else title
+            result = await add_document(chunk, chunk_title, category)
+            result_json = json.loads(result)
+            if result_json.get("success"):
+                added_ids.append(result_json.get("id"))
+        
+        return json.dumps({
+            "url": url,
+            "title": title,
+            "category": category,
+            "total_chunks": len(chunks),
+            "added_ids": added_ids,
+            "success": True
+        }, ensure_ascii=False)
+        
+    except Exception as e:
+        return json.dumps({
+            "url": url,
+            "error": str(e),
+            "success": False
+        }, ensure_ascii=False)
+
+
+@server.tool(
     name="list_documents",
     description="列出知识库中的所有文档"
 )
 async def list_documents(category: str = "") -> str:
-    """
-    列出知识库中的所有文档。
-    
-    参数:
-        category: 按分类筛选（可选）
-    
-    返回:
-        JSON字符串，包含文档列表
-    """
     try:
-        results = collection.get()
-        
         docs = []
-        for i in range(len(results["ids"])):
-            metadata = results["metadatas"][i]
+        for doc_id, doc in documents.items():
+            metadata = doc["metadata"]
             if category and metadata.get("category") != category:
                 continue
             docs.append({
-                "id": results["ids"][i],
+                "id": doc_id,
                 "title": metadata.get("title", ""),
                 "category": metadata.get("category", ""),
                 "added_at": metadata.get("added_at", ""),
-                "content_preview": results["documents"][i][:100] + "..." if len(results["documents"][i]) > 100 else results["documents"][i]
+                "content_preview": doc["content"][:100] + "..." if len(doc["content"]) > 100 else doc["content"]
             })
         
         return json.dumps({
@@ -239,23 +304,21 @@ async def list_documents(category: str = "") -> str:
     description="从知识库中删除文档"
 )
 async def delete_document(doc_id: str) -> str:
-    """
-    从知识库中删除文档。
-    
-    参数:
-        doc_id: 文档ID
-    
-    返回:
-        JSON字符串，包含删除结果
-    """
     try:
-        collection.delete(ids=[doc_id])
-        
-        return json.dumps({
-            "id": doc_id,
-            "deleted": True,
-            "success": True
-        }, ensure_ascii=False)
+        if doc_id in documents:
+            del documents[doc_id]
+            if doc_id in document_embeddings:
+                del document_embeddings[doc_id]
+            return json.dumps({
+                "id": doc_id,
+                "deleted": True,
+                "success": True
+            }, ensure_ascii=False)
+        else:
+            return json.dumps({
+                "error": f"Document {doc_id} not found",
+                "success": False
+            }, ensure_ascii=False)
         
     except Exception as e:
         return json.dumps({

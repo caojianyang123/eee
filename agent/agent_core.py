@@ -14,17 +14,23 @@ SYSTEM_PROMPT = """
 可用工具：
 1. search_knowledge_base: 搜索知识库中的相关文档，参数：query（搜索词），top_k（返回数量，默认5）
 2. crawl_web_content: 抓取网页内容，参数：url（网址），extract_body（是否提取正文，默认True）
+3. crawl_and_add: 爬取网页并自动存入知识库，参数：url（网址），title（标题，可选），category（分类，默认crawled）
+4. add_document: 向知识库添加文档，参数：content（内容），title（标题，可选），category（分类，可选）
+5. list_documents: 列出知识库中的所有文档，参数：category（分类筛选，可选）
+6. delete_document: 删除知识库中的文档，参数：doc_id（文档ID）
 
 工作流程：
 1. 分析用户问题，判断是否需要使用工具获取信息
-2. 如果需要，调用合适的工具获取信息
-3. 收到工具返回的结果后，直接基于结果进行总结回答
-4. 不要在收到工具结果后继续调用工具，除非结果不完整
+2. 如果需要搜索已有知识，使用 search_knowledge_base
+3. 如果需要爬取网页并保存到知识库，使用 crawl_and_add
+4. 如果仅需要爬取网页查看内容，使用 crawl_web_content
+5. 收到工具返回的结果后，直接基于结果进行总结回答
 
 重要规则：
+- 当用户说"爬取网页并保存"或"添加到知识库"时，使用 crawl_and_add
+- 当用户说"搜索知识库"或"查资料"时，使用 search_knowledge_base
 - 当工具返回结果后，必须直接总结回答，不要再调用工具
 - 如果工具返回了足够的信息，直接用中文总结给用户
-- 如果工具没有返回有用信息，可以尝试其他工具或直接回答
 """
 
 
